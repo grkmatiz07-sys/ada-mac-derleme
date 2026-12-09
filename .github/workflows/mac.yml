@@ -1,0 +1,47 @@
+# AdaOyun - iPhone derlemesi icin gecici Mac.
+# Unreal (Windows) bu Mac'e Tailscale uzerinden SSH ile baglanip C++ kodunu derler.
+# Depoda oyun dosyasi YOK; Mac is bitince silinir.
+name: Mac derleme sunucusu
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 240
+    steps:
+      - name: Xcode sec
+        run: |
+          ls /Applications | grep -i xcode || true
+          X=$(ls -d /Applications/Xcode_*.app | grep -v -i beta | sort -V | tail -1)
+          echo "Secilen: $X"
+          sudo xcode-select -s "$X"
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphoneos || true
+          sudo xcodebuild -runFirstLaunch || true
+      - name: SSH ac (sadece anahtarla)
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          echo "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFRsbeQ7y+IqId0HHz3OIOGY+ziiHD2u4l9SwQyTNJNu ada-ue-remote" >> ~/.ssh/authorized_keys
+          chmod 600 ~/.ssh/authorized_keys
+          sudo mkdir -p /etc/ssh/sshd_config.d
+          printf "PasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\n" | sudo tee /etc/ssh/sshd_config.d/99-ada.conf
+          sudo systemsetup -setremotelogin on || true
+          sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist || true
+          sleep 3
+          if ! nc -z 127.0.0.1 22; then sudo ssh-keygen -A; sudo /usr/sbin/sshd; sleep 2; fi
+          nc -z 127.0.0.1 22 && echo "SSH hazir" || (echo "SSH acilamadi"; exit 1)
+          whoami; echo $HOME; sw_vers
+      - name: Tailscale baglan
+        uses: tailscale/github-action@v3
+        with:
+          authkey: ${{ secrets.TS_AUTHKEY }}
+          hostname: ada-mac
+      - name: Bekle (Unreal derlesin)
+        run: |
+          tailscale ip -4 || true
+          for i in $(seq 1 230); do sleep 60; if [ -f ~/BITTI ]; then echo "bitti"; break; fi; done
+      - name: Kapat
+        if: always()
+        run: sudo tailscale logout || true
