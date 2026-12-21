@@ -8,6 +8,27 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 6
     steps:
+      - name: Prepare verified Go 1.27.5 for this job only
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]
+          dir=$(mktemp -d "$RUNNER_TEMP/ada-go.XXXXXXXX")
+          cd "$dir"
+          curl -q --proto '=https' --proto-redir '=https' --fail --location --silent --show-error --retry 2 --max-time 35 --output go.tgz https://go.dev/dl/go1.27.5.darwin-arm64.tar.gz
+          echo 'fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0  go.tgz' | shasum -a 256 -c -
+          tar -xzf go.tgz
+          export GOROOT="$dir/go"
+          export PATH="$GOROOT/bin:$PATH"
+          [[ "$(go version)" == 'go version go1.27.5 darwin/arm64' ]]
+          printf 'package main\nfunc main() {}\n' > probe.go
+          GOTOOLCHAIN=local GOPROXY=off go build -o probe probe.go
+          ./probe
+          echo "$GOROOT/bin" >> "$GITHUB_PATH"
+          echo "GOROOT=$GOROOT" >> "$GITHUB_ENV"
+          go version
       - name: Check AdaOyun iOS build prerequisites without project inputs
         shell: bash
         run: |
