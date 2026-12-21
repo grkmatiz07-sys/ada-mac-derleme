@@ -39,9 +39,20 @@ jobs:
           printf 'restrict,from="%s" %s\n' "$PC" "$CLIENT" > "$d/client"
           ssh-keygen -lf "$d/client" >/dev/null
           ssh-keygen -q -t ed25519 -N '' -f "$d/host"
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-          printf 'CODE_SIGNING_ALLOWED = NO\nCODE_SIGNING_REQUIRED = NO\nCODE_SIGN_IDENTITY =\n' > "$d/unsigned.xcconfig"
+          export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+          [[ -d "$DEVELOPER_DIR" && "$(uname -m)" == arm64 ]]
+          sudo -n xcode-select --switch "$DEVELOPER_DIR"
+          [[ "$(xcodebuild -version)" == $'Xcode 26.3\nBuild version 17C529' ]]
+          [[ "$(xcrun --sdk iphoneos --show-sdk-version)" == 26.2 ]]
+          for tool in clang swiftc ld lipo; do xcrun --sdk iphoneos --find "$tool" >/dev/null; done
+          for tool in rsync ssh-keygen sshd security go git; do command -v "$tool" >/dev/null; done
+          [[ -x /usr/bin/python3 && -w "$HOME" && -w "$RUNNER_TEMP" ]]
+          sudo -n /usr/bin/python3 -I -c 'import os,stat,signal,subprocess; assert os.geteuid()==0'
+          df -h "$HOME"
+          printf 'int main(void){return 0;}\n' | xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 -x c - -o "$d/probe"
+          xcrun lipo "$d/probe" -verify_arch arm64
+          echo 'Xcode 26.3 (17C529), iPhoneOS 26.2 and ARM64 compiler verified'
+          printf 'CODE_SIGNING_ALLOWED = NO\nCODE_SIGNING_REQUIRED = NO\nCODE_SIGN_IDENTITY =\nPROVISIONING_PROFILE_SPECIFIER =\n' > "$d/unsigned.xcconfig"
           touch "$d/start"
       - name: Build pinned Tailscale clients
         shell: bash
@@ -144,7 +155,7 @@ jobs:
           PermitTunnel no
           PermitUserEnvironment no
           PermitUserRC no
-          SetEnv XCODE_XCCONFIG_FILE=$d/unsigned.xcconfig
+          SetEnv XCODE_XCCONFIG_FILE=$d/unsigned.xcconfig DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
           MaxAuthTries 2
           LoginGraceTime 15
           UsePAM yes
@@ -232,5 +243,22 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo /usr/local/bin/tailscale logout
+          rc=0
+          sudo /usr/local/bin/tailscale logout || rc=$?
+          python3 -I - <<'PURGE' || rc=72
+          from pathlib import Path
+          import os
+          root=Path.home()/'UE5'/'Builds'
+          if root.exists():
+              if root.resolve()!=root: raise SystemExit('Unexpected build root')
+              for folder in root.glob('*/F/AdaOyun_Calisma/Codex/work/ios-d5e6ea3/AdaOyun/Intermediate/Remote/AdaOyun/IOS/Development'):
+                  if folder.resolve()!=folder: raise SystemExit('Unexpected build folder')
+                  for name in ('Certificate.p12','AdaOyun_Dev.mobileprovision'):
+                      (folder/name).unlink(missing_ok=True)
+          session=Path.home()/('.ada-ios-'+os.environ['GITHUB_RUN_ID']+'-'+os.environ['GITHUB_RUN_ATTEMPT'])
+          if session.resolve()!=session: raise SystemExit('Unexpected session directory')
+          for name in ('host','host.pub','client'):
+              (session/name).unlink(missing_ok=True)
+          PURGE
           sudo /usr/local/bin/tailscale status --json | python3 -c 'import sys,json; sys.exit(json.load(sys.stdin).get("BackendState") not in ("NeedsLogin","Stopped","NoState"))'
+          exit "$rc"
