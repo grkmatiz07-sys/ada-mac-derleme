@@ -66,7 +66,11 @@ jobs:
           set -euo pipefail
           umask 077
           [[ -n "$TS_AUTH" ]]
-          secret="$TS_AUTH"
+          secret=$(printf '%s' "$TS_AUTH" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+          if [[ ! "$secret" =~ ^tskey-auth-[a-zA-Z0-9_-]+$ ]]; then
+            echo "::error::Expected one Tailscale device auth key. Check the environment secret."
+            exit 12
+          fi
           unset TS_AUTH
           cd "$RUNNER_TEMP"
           key=$(mktemp "$RUNNER_TEMP/ada-auth.XXXXXXXX")
@@ -80,8 +84,23 @@ jobs:
             sudo /usr/local/bin/tailscale status --json >/dev/null 2>&1 && break
             sleep 1
           done
-          sudo /usr/local/bin/tailscale up --accept-routes=false --accept-dns=false --timeout=90s \
-            --hostname="ada-ios-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --auth-key="file:$key" > ada-up.log 2>&1
+          if ! sudo /usr/local/bin/tailscale up --accept-routes=false --accept-dns=false --timeout=90s \
+            --hostname="ada-ios-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --auth-key="file:$key" > ada-up.log 2>&1; then
+            if grep -Eiq 'invalid key|invalid auth|expired|already used|revoked|not found in database' ada-up.log; then
+              echo "::error::Auth key rejected or expired"
+            elif grep -Eiq 'timeout|deadline exceeded|no such host|dial tcp' ada-up.log; then
+              echo "::error::Control server connectivity failed"
+            elif grep -Eiq 'flag|usage:|non-default' ada-up.log; then
+              echo "::error::Client option conflict"
+            elif grep -Eiq 'tag|denied|forbidden|not authorized' ada-up.log; then
+              echo "::error::Authorization or tag rejected"
+            elif grep -Eiq 'daemon|socket|tailscaled' ada-up.log; then
+              echo "::error::Local daemon connection failed"
+            else
+              echo "::error::Network join failed before preference check"
+            fi
+            exit 13
+          fi
           rm -f "$key"
           sudo /usr/local/bin/tailscale debug prefs | python3 -c '
           import json,sys
