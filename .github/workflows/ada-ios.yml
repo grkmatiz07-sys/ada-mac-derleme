@@ -26,34 +26,63 @@ jobs:
           CLIENT: ${{ secrets.ADA_BUILD_PUBLIC_KEY }}
           TS_READY: ${{ secrets.ADA_EPHEMERAL_KEY != '' }}
         run: |
-          set -euo pipefail
+          set -Eeu -o pipefail
+          stage=init
+          trap 'rc=$?; printf "::error::Preflight %s failed (code %s, line %s)\n" "$stage" "$rc" "$LINENO" >&2; exit "$rc"' ERR
+          export PATH="$PATH:/usr/sbin:/sbin"
+          stage=workspace
           umask 077
-          [[ "$SOURCE" =~ ^[0-9a-f]{40}$ ]] || exit 2
+          stage=source
+          [[ "$SOURCE" =~ ^[0-9a-f]{40}$ ]]
+          stage=controller-ip
           [[ "$PC" =~ ^100\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]
+          stage=controller-network
           python3 -c 'import ipaddress,os; assert ipaddress.ip_address(os.environ["PC"]) in ipaddress.ip_network("100.64.0.0/10")'
-          [[ "$CLIENT" =~ ^(ssh-ed25519|ssh-rsa)[[:blank:]][A-Za-z0-9+/=]+$ ]] || exit 3
+          stage=ssh-key-format
+          [[ "$CLIENT" =~ ^(ssh-ed25519|ssh-rsa)[[:blank:]][A-Za-z0-9+/=]+$ ]]
+          stage=network-secret
           [[ "$TS_READY" == true ]]
           unset TS_READY
           d="$HOME/.ada-ios-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          stage=session-directory
           mkdir "$d"
           printf 'restrict,from="%s" %s\n' "$PC" "$CLIENT" > "$d/client"
+          stage=ssh-public-key
           ssh-keygen -lf "$d/client" >/dev/null
+          stage=host-key
           ssh-keygen -q -t ed25519 -N '' -f "$d/host"
+          stage=xcode-path
           export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+          stage=architecture
           [[ -d "$DEVELOPER_DIR" && "$(uname -m)" == arm64 ]]
+          stage=xcode-select
           sudo -n xcode-select --switch "$DEVELOPER_DIR"
-          [[ "$(xcodebuild -version)" == $'Xcode 26.3\nBuild version 17C529' ]]
+          stage=xcode-version
+          xcodebuild -version
+          [[ "$(xcodebuild -version | tr -d '\r')" == $'Xcode 26.3\nBuild version 17C529' ]]
+          stage=iphoneos-sdk
+          xcrun --sdk iphoneos --show-sdk-version
           [[ "$(xcrun --sdk iphoneos --show-sdk-version)" == 26.2 ]]
-          for tool in clang swiftc ld lipo; do xcrun --sdk iphoneos --find "$tool" >/dev/null; done
-          for tool in rsync ssh-keygen sshd security go git; do command -v "$tool" >/dev/null; done
+          stage=compiler-tools
+          for tool in clang swiftc ld lipo; do stage="check-$tool"; xcrun --sdk iphoneos --find "$tool" >/dev/null; done
+          stage=host-tools
+          for tool in rsync ssh-keygen sshd security go git; do stage="check-$tool"; command -v "$tool" >/dev/null; done
+          stage=permissions
           [[ -x /usr/bin/python3 && -w "$HOME" && -w "$RUNNER_TEMP" ]]
+          stage=privileges
           sudo -n /usr/bin/python3 -I -c 'import os,stat,signal,subprocess; assert os.geteuid()==0'
+          stage=disk
           df -h "$HOME"
+          stage=compile-arm64
           printf 'int main(void){return 0;}\n' | xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 -x c - -o "$d/probe"
+          stage=verify-arm64
           xcrun lipo "$d/probe" -verify_arch arm64
           echo 'Xcode 26.3 (17C529), iPhoneOS 26.2 and ARM64 compiler verified'
+          stage=unsigned-config
           printf 'CODE_SIGNING_ALLOWED = NO\nCODE_SIGNING_REQUIRED = NO\nCODE_SIGN_IDENTITY =\nPROVISIONING_PROFILE_SPECIFIER =\n' > "$d/unsigned.xcconfig"
+          stage=start-marker
           touch "$d/start"
+          trap - ERR
       - name: Build pinned Tailscale clients
         shell: bash
         timeout-minutes: 12
