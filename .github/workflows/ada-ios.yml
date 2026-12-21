@@ -43,15 +43,57 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           printf 'CODE_SIGNING_ALLOWED = NO\nCODE_SIGNING_REQUIRED = NO\nCODE_SIGN_IDENTITY =\n' > "$d/unsigned.xcconfig"
           touch "$d/start"
+      - name: Build pinned Tailscale clients
+        shell: bash
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          git clone --quiet --branch v1.104.4 https://github.com/tailscale/tailscale.git ada-ts
+          cd ada-ts
+          [[ "$(git rev-parse HEAD)" == 27047635f237d1f3e0b08c0f487674757f30d2f7 ]]
+          for tool in tailscale tailscaled; do
+            TS_USE_TOOLCHAIN=1 ./build_dist.sh -o "$RUNNER_TEMP/$tool" "./cmd/$tool"
+            sudo install -m 755 "$RUNNER_TEMP/$tool" "/usr/local/bin/$tool"
+          done
       - name: Join isolated build network
         id: network
-        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c
-        with:
-          authkey: ${{ secrets.ADA_EPHEMERAL_KEY }}
-          hostname: ada-ios-${{ github.run_id }}-${{ github.run_attempt }}
-          use-cache: 'false'
-          args: '--accept-routes=false --accept-dns=false'
-          retry: '1'
+        shell: bash
+        timeout-minutes: 3
+        env:
+          TS_AUTH: ${{ secrets.ADA_EPHEMERAL_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ -n "$TS_AUTH" ]]
+          secret="$TS_AUTH"
+          unset TS_AUTH
+          cd "$RUNNER_TEMP"
+          key=$(mktemp "$RUNNER_TEMP/ada-auth.XXXXXXXX")
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$secret" > "$key"
+          unset secret
+          sudo /usr/local/bin/tailscaled --state=mem: > ada-daemon.log 2>&1 </dev/null &
+          daemon=$!
+          for i in {1..30}; do
+            kill -0 "$daemon" || exit 11
+            sudo /usr/local/bin/tailscale status --json >/dev/null 2>&1 && break
+            sleep 1
+          done
+          sudo /usr/local/bin/tailscale up --accept-routes=false --accept-dns=false --timeout=90s \
+            --hostname="ada-ios-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --auth-key="file:$key" > ada-up.log 2>&1
+          rm -f "$key"
+          sudo /usr/local/bin/tailscale debug prefs | python3 -c '
+          import json,sys
+          p=json.load(sys.stdin)
+          if p.get("RouteAll") is not False or p.get("CorpDNS") is not False:
+              raise SystemExit("Route and DNS isolation not confirmed")
+          print("Route and DNS acceptance disabled")'
+          sudo /usr/local/bin/tailscale status --json | python3 -c '
+          import json,os,sys
+          s=json.load(sys.stdin)
+          if s.get("BackendState")!="Running" or s["Self"].get("Tags")!=["tag:ada-ios-"+os.environ["SOURCE"][:7]]:
+              raise SystemExit("Invalid network identity")'
       - name: AdaOyun Unreal remote build and ARM64 verification
         shell: bash
         timeout-minutes: 80
@@ -61,7 +103,7 @@ jobs:
           set -euo pipefail
           umask 077
           d="$HOME/.ada-ios-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          ip=$(tailscale ip -4)
+          ip=$(sudo /usr/local/bin/tailscale ip -4)
           [[ "$ip" =~ ^100\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "::add-mask::$ip"
           cd "$d"
@@ -147,5 +189,6 @@ jobs:
         timeout-minutes: 1
         shell: bash
         run: |
-          set -eu
-          sudo tailscale logout
+          set -euo pipefail
+          sudo /usr/local/bin/tailscale logout
+          sudo /usr/local/bin/tailscale status --json | python3 -c 'import sys,json; sys.exit(json.load(sys.stdin).get("BackendState") not in ("NeedsLogin","Stopped","NoState"))'
