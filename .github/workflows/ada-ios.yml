@@ -153,15 +153,38 @@ jobs:
           sudo /usr/sbin/sshd -D -e -f "$d/sshd.conf" >"$d/daemon.log" 2>&1 &
           worker=$!
           close_listener() {
-            if [[ -s "$d/daemon.pid" ]]; then
-              pid=$(cat "$d/daemon.pid")
-              if [[ "$pid" =~ ^[0-9]+$ ]] && ps -p "$pid" -o command= | grep -Fq "$d/sshd.conf"; then
-                sudo kill -TERM "$pid" || true
-              fi
-            fi
+            sudo -n /usr/bin/python3 -I - "$d" <<'CLEANUP'
+          import os, re, signal, stat, subprocess, sys
+          directory=sys.argv[1]
+          fd=os.open(directory+"/daemon.pid", os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+          with os.fdopen(fd,"rb") as f:
+              s=os.fstat(fd)
+              if not stat.S_ISREG(s.st_mode) or s.st_uid!=0 or s.st_mode & 0o022 or s.st_nlink!=1:
+                  sys.exit("Unsafe listener PID file")
+              raw=f.read(32)
+          if not re.fullmatch(rb"[1-9][0-9]{0,8}\n?",raw) or int(raw)<=1:
+              sys.exit("Invalid listener PID")
+          pid=int(raw)
+          info=subprocess.check_output(["/bin/ps","-ww","-p",str(pid),"-o","uid=,command="],text=True)
+          expected="/usr/sbin/sshd -D -e -f "+directory+"/sshd.conf"
+          if not re.fullmatch(r"\s*0\s+(?:sshd: )?"+re.escape(expected)+r"(?: \[listener\][^\n]*)?\s*",info):
+              sys.exit("Listener identity mismatch")
+          os.kill(pid,signal.SIGTERM)
+          CLEANUP
           }
-          trap close_listener EXIT
-          trap 'exit 1' INT TERM
+          finish_listener() {
+            local rc=$?
+            trap - EXIT
+            trap '' INT TERM
+            if ! close_listener; then
+              echo "::warning::SSH listener cleanup failed (original exit $rc)" >&2
+              if [[ "$rc" == 0 ]]; then rc=70; fi
+            fi
+            exit "$rc"
+          }
+          trap finish_listener EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
           for i in {1..15}; do
             kill -0 "$worker" || exit 4
             [[ -s daemon.pid ]] && break
@@ -186,8 +209,8 @@ jobs:
             sleep 3
           done
           [[ -f DONE && -f last-live && "$(cat DONE)" == "$SOURCE" ]] || exit 10
-          close_listener
           trap - EXIT
+          close_listener || { echo "::error::SSH listener cleanup failed" >&2; exit 70; }
           python3 - <<'PY'
           from pathlib import Path
           import subprocess, zipfile, hashlib, re
