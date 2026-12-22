@@ -319,7 +319,10 @@ jobs:
           root=Path.home()/'UE5'/'Builds'
           if root.exists():
               if root.resolve()!=root: raise SystemExit('Unexpected build root')
-              for folder in root.glob('*/F/AdaOyun_Calisma/Codex/work/ios-d5e6ea3/AdaOyun/Intermediate/Remote/AdaOyun/IOS/Development'):
+              for folder in (
+                  *root.glob('*/F/AdaOyun_Calisma/Codex/work/ios-d5e6ea3/AdaOyun/Intermediate/Remote/AdaOyun/IOS/Development'),
+                  *root.glob('*/F/AdaOyun_Calisma/Codex/work/ios-G235/AdaOyun/Intermediate/Remote/AdaOyun/IOS/Development'),
+              ):
                   if folder.resolve()!=folder: raise SystemExit('Unexpected build folder')
                   for name in ('Certificate.p12','AdaOyun_Dev.mobileprovision'):
                       (folder/name).unlink(missing_ok=True)
