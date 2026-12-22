@@ -178,6 +178,7 @@ jobs:
         shell: bash
         timeout-minutes: 80
         env:
+          ADA_PROOF: ${{ secrets.ADA_HOST_PROOF }}
           PC: ${{ secrets.ADA_PC_IPV4 }}
         run: |
           set -euo pipefail
@@ -187,7 +188,24 @@ jobs:
           [[ "$ip" =~ ^100\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "::add-mask::$ip"
           cd "$d"
+          proof=$(python3 - "$ip" <<'PROOF'
+          import base64, hashlib, hmac, os, pathlib, re, sys
+          e = os.environ
+          key = e['ADA_PROOF']
+          if not re.fullmatch('[0-9a-f]{64}', key) or e['GITHUB_RUN_ATTEMPT'] != '1':
+              raise SystemExit('Invalid verification inputs')
+          kind, encoded, *_ = pathlib.Path('host.pub').read_text().split()
+          if kind != 'ssh-ed25519':
+              raise SystemExit('Unexpected host key')
+          fp = 'SHA256:' + base64.b64encode(hashlib.sha256(base64.b64decode(encoded, validate=True)).digest()).decode().rstrip('=')
+          msg = ' '.join(['ADA1', e['GITHUB_REPOSITORY'], e['GITHUB_RUN_ID'], '1', e['SOURCE'], e['GITHUB_SHA'], sys.argv[1], fp])
+          print(hmac.digest(bytes.fromhex(key), msg.encode('ascii'), 'sha256').hex())
+          PROOF
+          )
+          unset ADA_PROOF
+          [[ "$proof" =~ ^[a-f0-9]{64}$ ]]
           cat > sshd.conf <<EOF
+          VersionAddendum ADA1-$proof
           Port 22
           ListenAddress $ip
           AddressFamily inet
