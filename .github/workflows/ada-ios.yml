@@ -1,9 +1,14 @@
 name: AdaOyun iOS verified build
+run-name: 'G235 ${{ inputs.source }} ${{ inputs.request }}'
 'on':
   workflow_dispatch:
     inputs:
       source:
         description: Full AdaOyun source commit
+        required: true
+        type: string
+      request:
+        description: Unique controller request ID
         required: true
         type: string
 permissions: {}
@@ -17,8 +22,15 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 90
     env:
+      REQUEST_ID: ${{ inputs.request }}
       SOURCE: ${{ inputs.source }}
     steps:
+      - name: Check G-235 request
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE" == 'e1d9d7a953bf62e9e5501394a22828ae88dba990' ]]
+          [[ "$REQUEST_ID" =~ ^[0-9a-f]{24}$ ]]
       - name: Prepare verified Go 1.27.5 for this job only
         shell: bash
         timeout-minutes: 2
@@ -40,7 +52,105 @@ jobs:
           echo "$GOROOT/bin" >> "$GITHUB_PATH"
           echo "GOROOT=$GOROOT" >> "$GITHUB_ENV"
           go version
+      - name: Check AdaOyun iOS build prerequisites without project inputs
+        id: preflight
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export PATH="$PATH:/usr/sbin:/sbin"
+          command -v python3 || { echo "::error::python3 unavailable"; exit 1; }
+          python3 -I - <<'PY'
+          import os, platform, shutil, subprocess, sys, tempfile
+          from pathlib import Path
+
+          results = []
+          def check(name, fn):
+              try:
+                  value = fn()
+                  if value is False:
+                      raise ValueError("condition not met")
+                  detail = str(value) if value not in (True, None) else "OK"
+                  results.append((name, "PASS", detail))
+                  print(name, detail, flush=True)
+              except Exception as exc:
+                  detail = str(exc).replace("\n", " ")[:250]
+                  results.append((name, "FAIL", detail))
+                  print(f"::error title={name}::{detail}", flush=True)
+
+          def run(*cmd, data=None):
+              p = subprocess.run(cmd, input=data, text=True, capture_output=True, timeout=40)
+              if p.returncode:
+                  raise RuntimeError(f"exit {p.returncode}: {p.stderr.strip()[:180]}")
+              return p.stdout.strip()
+
+          def match(actual, expected):
+              if actual != expected:
+                  raise ValueError(f"expected {expected!r}, got {actual!r}")
+              return actual.replace("\n", " ")
+
+          def writable(parent):
+              with tempfile.TemporaryFile(dir=parent) as f:
+                  f.write(b"probe")
+                  f.flush()
+                  os.fsync(f.fileno())
+
+          home = Path.home()
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          check("macOS", lambda: match(platform.system(), "Darwin"))
+          check("Host CPU", lambda: match(run("uname", "-m"), "arm64"))
+          check("Free disk GiB", lambda: round(shutil.disk_usage(tmp).free / 2**30, 2))
+          check("RAM GiB", lambda: round(int(run("sysctl", "-n", "hw.memsize")) / 2**30, 2))
+          check("Home write", lambda: writable(home))
+          check("Temporary write", lambda: writable(tmp))
+          for tool in ("rsync", "ssh-keygen", "sshd", "security", "go", "git", "xcode-select", "xcrun", "xcodebuild", "sudo", "zip", "unzip", "xattr"):
+              check("Installed " + tool, lambda: shutil.which(tool) is not None)
+          check("System daemon executable only", lambda: os.access("/usr/sbin/sshd", os.X_OK))
+          check("System Python privileges", lambda: run("sudo", "-n", "/usr/bin/python3", "-I", "-c", "import os,stat,signal,subprocess,sys; sys.exit(os.geteuid()!=0)"))
+          check("Default Xcode", lambda: run("xcodebuild", "-version").replace("\n", " "))
+          dev = "/Applications/Xcode_26.3.app/Contents/Developer"
+          os.environ["DEVELOPER_DIR"] = dev
+          check("Developer directory", lambda: Path(dev).is_dir())
+          check("Select Xcode on disposable runner", lambda: run("sudo", "-n", "xcode-select", "--switch", dev))
+          check("Xcode version", lambda: match(run("xcodebuild", "-version"), "Xcode 26.3\nBuild version 17C529"))
+          sdk = ("xcrun", "--sdk", "iphoneos")
+          check("iPhoneOS SDK", lambda: match(run(*sdk, "--show-sdk-version"), "26.2"))
+          check("SDK directory", lambda: Path(run(*sdk, "--show-sdk-path")).is_dir())
+          for tool in ("clang", "clang++", "ld", "swiftc", "lipo", "vtool", "metal", "metallib"):
+              check("SDK " + tool, lambda: os.access(run(*sdk, "--find", tool), os.X_OK))
+
+          with tempfile.TemporaryDirectory(dir=tmp) as folder:
+              out = Path(folder)
+              def compile_probe(compiler, lang, source):
+                  dest = str(out / compiler)
+                  run(*sdk, compiler, "-arch", "arm64", "-miphoneos-version-min=15.0", "-x", lang, "-", "-o", dest, data=source)
+                  run("xcrun", "lipo", dest, "-verify_arch", "arm64")
+                  headers = run("xcrun", "vtool", "-show-build", dest)
+                  if not any(line.split() == ["platform", "IOS"] for line in headers.splitlines()):
+                      raise ValueError("not an iPhoneOS executable")
+                  return "linked arm64 iPhoneOS"
+              check("C ARM64", lambda: compile_probe("clang", "c", "int main(void){return 0;}"))
+              check("C++ ARM64", lambda: compile_probe("clang++", "c++", "#include <vector>\nint main(){std::vector<int> v;return int(v.size());}"))
+              def metal():
+                  src = out / "test.metal"
+                  src.write_text("#include <metal_stdlib>\nusing namespace metal;\nkernel void probe(device uint* a [[buffer(0)]], uint i [[thread_position_in_grid]]) {a[i]=i;}\n")
+                  air, lib = out / "test.air", out / "test.metallib"
+                  run(*sdk, "metal", "-c", str(src), "-o", str(air))
+                  run(*sdk, "metallib", str(air), "-o", str(lib))
+                  return lib.read_bytes()[:4] == b"MTLB"
+              check("Metal compile and link", metal)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as report:
+              print("| Check | Result | Detail |\n|---|---|---|", file=report)
+              for name, state, detail in results:
+                  print("|", name, "|", state, "|", detail.replace("|", "/"), "|", file=report)
+          passed = sum(state == "PASS" for _, state, _ in results)
+          print(f"AdaOyun iOS preflight {passed}/{len(results)}")
+          if passed != 38 or len(results) != 38:
+              sys.exit("Expected all 38 AdaOyun checks to pass")
+          PY
       - name: Validate AdaOyun build inputs
+        id: inputs_checked
         shell: bash
         env:
           PC: ${{ secrets.ADA_PC_IPV4 }}
@@ -72,33 +182,9 @@ jobs:
           ssh-keygen -lf "$d/client" >/dev/null
           stage=host-key
           ssh-keygen -q -t ed25519 -N '' -f "$d/host"
-          stage=xcode-path
-          export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
-          stage=architecture
-          [[ -d "$DEVELOPER_DIR" && "$(uname -m)" == arm64 ]]
-          stage=xcode-select
-          sudo -n xcode-select --switch "$DEVELOPER_DIR"
-          stage=xcode-version
-          xcodebuild -version
-          [[ "$(xcodebuild -version | tr -d '\r')" == $'Xcode 26.3\nBuild version 17C529' ]]
-          stage=iphoneos-sdk
-          xcrun --sdk iphoneos --show-sdk-version
-          [[ "$(xcrun --sdk iphoneos --show-sdk-version)" == 26.2 ]]
-          stage=compiler-tools
-          for tool in clang swiftc ld lipo; do stage="check-$tool"; xcrun --sdk iphoneos --find "$tool" >/dev/null; done
-          stage=host-tools
-          for tool in rsync ssh-keygen sshd security go git; do stage="check-$tool"; command -v "$tool" >/dev/null; done
-          stage=permissions
+          stage=selected-xcode
+          [[ "$(xcode-select -p)" == /Applications/Xcode_26.3.app/Contents/Developer ]]
           [[ -x /usr/bin/python3 && -w "$HOME" && -w "$RUNNER_TEMP" ]]
-          stage=privileges
-          sudo -n /usr/bin/python3 -I -c 'import os,stat,signal,subprocess; assert os.geteuid()==0'
-          stage=disk
-          df -h "$HOME"
-          stage=compile-arm64
-          printf 'int main(void){return 0;}\n' | xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 -x c - -o "$d/probe"
-          stage=verify-arm64
-          xcrun lipo "$d/probe" -verify_arch arm64
-          echo 'Xcode 26.3 (17C529), iPhoneOS 26.2 and ARM64 compiler verified'
           stage=unsigned-config
           printf 'CODE_SIGNING_ALLOWED = NO\nCODE_SIGNING_REQUIRED = NO\nCODE_SIGN_IDENTITY =\nPROVISIONING_PROFILE_SPECIFIER =\n' > "$d/unsigned.xcconfig"
           stage=start-marker
@@ -306,13 +392,17 @@ jobs:
           print('AdaOyun iOS ARM64 verified')
           PY
       - name: Disconnect ephemeral node
-        if: always() && steps.network.outcome != 'skipped'
+        if: always() && steps.inputs_checked.outcome != 'skipped'
+        env:
+          JOIN_ATTEMPTED: ${{ steps.network.outcome != 'skipped' }}
         timeout-minutes: 1
         shell: bash
         run: |
           set -euo pipefail
           rc=0
-          sudo /usr/local/bin/tailscale logout || rc=$?
+          if [[ "$JOIN_ATTEMPTED" == true ]]; then
+            sudo /usr/local/bin/tailscale logout || rc=$?
+          fi
           python3 -I - <<'PURGE' || rc=72
           from pathlib import Path
           import os
@@ -331,5 +421,7 @@ jobs:
           for name in ('host','host.pub','client'):
               (session/name).unlink(missing_ok=True)
           PURGE
-          sudo /usr/local/bin/tailscale status --json | python3 -c 'import sys,json; sys.exit(json.load(sys.stdin).get("BackendState") not in ("NeedsLogin","Stopped","NoState"))'
+          if [[ "$JOIN_ATTEMPTED" == true ]]; then
+            sudo /usr/local/bin/tailscale status --json | python3 -c 'import sys,json; sys.exit(json.load(sys.stdin).get("BackendState") not in ("NeedsLogin","Stopped","NoState"))'
+          fi
           exit "$rc"
