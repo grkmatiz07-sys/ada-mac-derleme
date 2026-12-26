@@ -29,7 +29,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$SOURCE" == 'e1d9d7a953bf62e9e5501394a22828ae88dba990' || "$SOURCE" == 'a0329d11b9c7d676bc1762b7c0ad83af1d2d1248' ]]
+          [[ "$SOURCE" == 'e1d9d7a953bf62e9e5501394a22828ae88dba990' || "$SOURCE" == 'a0329d11b9c7d676bc1762b7c0ad83af1d2d1248' || "$SOURCE" == '70b6c047ec631dfdaadc216deab057a575498c04' ]]
           [[ "$REQUEST_ID" =~ ^[0-9a-f]{24}$ ]]
       - name: Prepare verified Go 1.27.5 for this job only
         shell: bash
@@ -413,6 +413,7 @@ jobs:
                   *root.glob('*/F/AdaOyun_Calisma/Codex/work/ios-d5e6ea3/AdaOyun/Intermediate/Remote/AdaOyun/IOS/Development'),
                   *root.glob('*/F/AdaOyun_Calisma/Codex/work/ios-G235/AdaOyun/Intermediate/Remote/AdaOyun/IOS/Development'),
                   *root.glob('*/F/AdaOyun_Calisma/Codex/work/ios-G236/full/20261224-145533-6ac61203/AdaOyunBuild/AdaOyun/Intermediate/Remote/AdaOyun/IOS/Development'),
+                  *root.glob('*/E/AdaOyun_Onbellek/Codex/G244/full/20261226-222748-70b6c047/AdaOyunBuild/AdaOyun/Intermediate/Remote/AdaOyun/IOS/Development'),
               ):
                   if folder.resolve()!=folder: raise SystemExit('Unexpected build folder')
                   for name in ('Certificate.p12','AdaOyun_Dev.mobileprovision'):
